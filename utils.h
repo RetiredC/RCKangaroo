@@ -88,6 +88,8 @@ class TFastBase
 private:
 	MemPool mps[256];
 	TListRec lists[256][256][256];
+	u64 blockCount;
+	bool allocationFailed;
 	int lower_bound(TListRec* list, int mps_ind, u8* data);
 public:
 	u8 Header[256];
@@ -99,8 +101,9 @@ public:
 	u8* FindDataBlock(u8* data);
 	u8* FindOrAddDataBlock(u8* data);
 	u64 GetBlockCnt();
-	bool LoadFromFile(char* fn);
-	bool SaveToFile(char* fn);
+	bool HasAllocationError() const { return allocationFailed; }
+	bool LoadFromFile(const char* fn);
+	bool SaveToFile(const char* fn, u64* payloadHash = NULL);
 };
 
 bool IsFileExist(char* fn);

@@ -6,6 +6,14 @@
 
 #include <iostream>
 #include <vector>
+#include <atomic>
+#include <cerrno>
+#include <climits>
+#include <cmath>
+#include <csignal>
+#include <cstring>
+#include <cstdlib>
+#include <string>
 
 #include "cuda_runtime.h"
 #include "cuda.h"
@@ -13,6 +21,7 @@
 #include "defs.h"
 #include "utils.h"
 #include "GpuKang.h"
+#include "Checkpoint.h"
 
 
 EcJMP EcJumps1[JMP_CNT];
@@ -42,7 +51,8 @@ EcInt gPrivKey;
 volatile u64 TotalOps;
 u32 TotalSolved;
 u32 gTotalErrors;
-volatile u64 PntTotalOps;
+u64 PntTotalOps;
+u64 gDrainedOps;
 bool IsBench;
 
 u32 gDP;
@@ -55,6 +65,42 @@ char gTamesFileName[1024];
 double gMax;
 bool gGenMode; //tames generation mode
 bool gIsOpsLimit;
+bool gInterrupted;
+u64 gMaxDps;
+char gCheckpointFile[1024];
+char gResumeFile[1024];
+int gCheckpointMinutes;
+CheckpointInfo gResumeInfo;
+bool gHaveResumeInfo;
+bool gFinalSaveFailed;
+bool gRunFailed;
+bool gWorkerStopTimedOut;
+bool gTurboRequested;
+bool gGenericRequested;
+bool gIncompleteCheckpointLoaded;
+std::atomic<bool> gCheckpointPause{false};
+std::atomic<bool> gDpLossThisRun{false};
+volatile sig_atomic_t gCheckpointRequested = 0;
+
+static const u64 CHECKPOINT_PAUSE_TIMEOUT_MS = 30000;
+static const u64 WORKER_STOP_TIMEOUT_MS = 30000;
+
+#ifdef _WIN32
+BOOL WINAPI CheckpointControlHandler(DWORD event)
+{
+	if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT)
+	{
+		gCheckpointRequested = 1;
+		return TRUE;
+	}
+	return FALSE;
+}
+#else
+void CheckpointSignalHandler(int)
+{
+	gCheckpointRequested = 1;
+}
+#endif
 
 #pragma pack(push, 1)
 struct DBRec
@@ -116,18 +162,34 @@ void InitGpus()
 		GpuKangs[GpuCnt]->mpCnt = deviceProp.multiProcessorCount;
 		GpuKangs[GpuCnt]->JumperInd = GpuCnt;
 
-		if ((cm != 89) && (cm != 120))
+		GpuKangs[GpuCnt]->Is5xxx = (cm == 120);
+		const bool isStage10Target = (cm == 120) && deviceProp.multiProcessorCount == 170 &&
+			strstr(deviceProp.name, "RTX 5090") != NULL;
+		if (gGenericRequested)
+		{
+			GpuKangs[GpuCnt]->sm_inv_cnt = 0;
+			printf("GPU %d: generic CUDA kernels selected.\r\n", i);
+		}
+		else if (cm == 120 && !isStage10Target && !gTurboRequested)
+		{
+			GpuKangs[GpuCnt]->sm_inv_cnt = 0;
+			printf("GPU %d: generic CUDA kernels selected; use -turbo to test the stock sm120 cubin.\r\n", i);
+		}
+		else if ((cm != 89) && (cm != 120))
 		{
 			GpuKangs[GpuCnt]->sm_inv_cnt = 0;
 			printf("GPU %d: use 3.x version of RCKangaroo to get better performance!\r\n", i);
 		}
 		else
 		{
-			GpuKangs[GpuCnt]->Is5xxx = (deviceProp.major == 12);
 			GpuKangs[GpuCnt]->sm_inv_cnt = GpuKangs[GpuCnt]->Is5xxx ? (GpuKangs[GpuCnt]->mpCnt / 24) : (GpuKangs[GpuCnt]->mpCnt / 32);
 			if (!GpuKangs[GpuCnt]->sm_inv_cnt)
 				GpuKangs[GpuCnt]->sm_inv_cnt = 1;
-			printf("GPU %d: turbo kernel is enabled!\r\n", i);
+			GpuKangs[GpuCnt]->UseStage10Cubin = isStage10Target;
+			if (isStage10Target)
+				printf("GPU %d: RTX 5090 Stage 10 turbo kernel is enabled; use -generic for fallback.\r\n", i);
+			else
+				printf("GPU %d: %sturbo kernel is enabled!\r\n", i, cm == 120 ? "experimental stock sm120 " : "");
 		}
 		GpuCnt++;
 	}
@@ -138,6 +200,7 @@ u32 __stdcall kang_thr_proc(void* data)
 {
 	RCGpuKang* Kang = (RCGpuKang*)data;
 	Kang->Execute();
+	Kang->WorkerDone.store(true, std::memory_order_release);
 	InterlockedDecrement(&ThrCnt);
 	return 0;
 }
@@ -146,6 +209,7 @@ void* kang_thr_proc(void* data)
 {
 	RCGpuKang* Kang = (RCGpuKang*)data;
 	Kang->Execute();
+	Kang->WorkerDone.store(true, std::memory_order_release);
 	__sync_fetch_and_sub(&ThrCnt, 1);
 	return 0;
 }
@@ -155,23 +219,37 @@ void AddPointsToList(u32* data, int pnt_cnt, u32 KangCnt, u64 ops_cnt, int Jumpe
 	for (int i = 0; i < pnt_cnt; i++) //convert KangInd to KangType
 	{
 		u32* p = data + (GPU_DP_SIZE / 4) * i;
-		int KangInd = p[10];
+		u32 KangInd = p[10];
 		p[10] = (KangInd < KangCnt / 3) ? TAME : WILD;
 
 		//optional: restart kang after DP
 		//GpuKangs[JumperInd]->ToRestartKangaroo(KangInd);
 	}
 	csAddPoints.Enter();
+	PntTotalOps += ops_cnt;
+	if (!pnt_cnt)
+	{
+		csAddPoints.Leave();
+		return;
+	}
 	if (PntIndex + pnt_cnt >= MAX_CNT_LIST)
 	{
+		gDpLossThisRun.store(true, std::memory_order_release);
 		csAddPoints.Leave();
 		printf("DPs buffer overflow, some points lost, increase DP value!\r\n");
 		return;
 	}
 	memcpy(pPntList + GPU_DP_SIZE * PntIndex, data, pnt_cnt * GPU_DP_SIZE);
 	PntIndex += pnt_cnt;
-	PntTotalOps += ops_cnt;
 	csAddPoints.Leave();
+}
+
+u64 ReadPointTotalOps()
+{
+	csAddPoints.Enter();
+	u64 total = PntTotalOps;
+	csAddPoints.Leave();
+	return total;
 }
 
 bool Collision_SOTA(EcPoint& pnt, EcInt t, int TameType, EcInt w, int WildType, bool IsNeg)
@@ -212,9 +290,11 @@ bool Collision_SOTA(EcPoint& pnt, EcInt t, int TameType, EcInt w, int WildType, 
 void CheckNewPoints()
 {
 	csAddPoints.Enter();
+	const u64 opsAtSwap = PntTotalOps;
 	if (!PntIndex)
 	{
 		csAddPoints.Leave();
+		gDrainedOps = opsAtSwap;
 		return;
 	}
 
@@ -286,6 +366,7 @@ void CheckNewPoints()
 			break;
 		}
 	}
+	gDrainedOps = opsAtSwap;
 }
 
 void ShowStats(u64 tm_start, double exp_ops, double dp_val)
@@ -307,20 +388,103 @@ void ShowStats(u64 tm_start, double exp_ops, double dp_val)
 	for (int i = 1; i < GpuCnt; i++)
 		speed += GpuKangs[i]->GetStatsSpeed();
 
-	u64 est_dps_cnt = (u64)(exp_ops / dp_val);
-	u64 exp_sec = 0xFFFFFFFFFFFFFFFFull;
-	if (speed)
-		exp_sec = (u64)((exp_ops / 1000000) / speed); //in sec
-	u64 exp_days = exp_sec / (3600 * 24);
-	int exp_hours = (int)(exp_sec - exp_days * (3600 * 24)) / 3600;
-	int exp_min = (int)(exp_sec - exp_days * (3600 * 24) - exp_hours * 3600) / 60;
+	u64 est_dps_cnt = (gGenMode && gMaxDps) ? gMaxDps : (u64)(exp_ops / dp_val);
+	double estimated_ops = (gGenMode && gMaxDps) ? (double)gMaxDps * dp_val : exp_ops;
 
 	u64 sec = (GetTickCount64() - tm_start) / 1000;
 	u64 days = sec / (3600 * 24);
 	int hours = (int)(sec - days * (3600 * 24)) / 3600;
 	int min = (int)(sec - days * (3600 * 24) - hours * 3600) / 60;
 	 
+	if (speed <= 0)
+	{
+		printf("%sSpeed: 0 MKeys/s, Err: %d, DPs: %lluK/%lluK, Time: %llud:%02dh:%02dm/ETA pending\r\n", gGenMode ? "GEN: " : (IsBench ? "BENCH: " : "MAIN: "), gTotalErrors, db.GetBlockCnt()/1000, est_dps_cnt/1000, days, hours, min);
+		return;
+	}
+	u64 exp_sec = (u64)((estimated_ops / 1000000) / speed); //in sec
+	u64 exp_days = exp_sec / (3600 * 24);
+	int exp_hours = (int)(exp_sec - exp_days * (3600 * 24)) / 3600;
+	int exp_min = (int)(exp_sec - exp_days * (3600 * 24) - exp_hours * 3600) / 60;
 	printf("%sSpeed: %d MKeys/s, Err: %d, DPs: %lluK/%lluK, Time: %llud:%02dh:%02dm/%llud:%02dh:%02dm\r\n", gGenMode ? "GEN: " : (IsBench ? "BENCH: " : "MAIN: "), speed, gTotalErrors, db.GetBlockCnt()/1000, est_dps_cnt/1000, days, hours, min, exp_days, exp_hours, exp_min);
+}
+
+bool SaveCurrentCheckpoint(double maxTotalOps, bool bestEffort = false)
+{
+	const u64 blockCount = db.GetBlockCnt();
+	const bool incomplete = gIncompleteCheckpointLoaded ||
+		gDpLossThisRun.load(std::memory_order_acquire) ||
+		db.HasAllocationError() || gRunFailed || bestEffort;
+	if (!blockCount)
+	{
+		printf("Checkpoint skipped: no completed DP entries are available to save.%s\r\n",
+			incomplete ? " Progress may be incomplete." : "");
+		fflush(stdout);
+		return true;
+	}
+	CheckpointInfo info = {};
+	memcpy(info.magic, "RCKCP01", 7);
+	info.version = 1;
+	info.mode = gGenMode ? CHECKPOINT_TAMES : CHECKPOINT_SOLVE;
+	info.range = gRange;
+	info.dp = gDP;
+	info.totalOps = bestEffort ? gDrainedOps : ReadPointTotalOps();
+	info.blockCount = blockCount;
+	info.maxDps = gMaxDps;
+	info.maxFactor = gMax;
+	info.maxTotalOps = maxTotalOps;
+	if (incomplete)
+		info.reserved[0] |= CHECKPOINT_FLAG_INCOMPLETE_DPS;
+	if (!gGenMode)
+		gPntToSolve.SaveToBuffer64(info.target);
+	memcpy(db.Header, &info, sizeof(info));
+	std::string error;
+	if (!SaveDatabaseAtomic(gCheckpointFile, db, error))
+	{
+		printf("Checkpoint save failed: %s\r\n", error.c_str());
+		return false;
+	}
+	if (incomplete)
+		printf("INCOMPLETE host DP checkpoint saved: %s (%llu DPs). Lost or in-flight GPU points may be omitted.\r\n",
+			gCheckpointFile, (unsigned long long)info.blockCount);
+	else
+		printf("Checkpoint saved: %s (%llu DPs)\r\n", gCheckpointFile, (unsigned long long)info.blockCount);
+	fflush(stdout);
+	return true;
+}
+
+bool PauseAndSaveCheckpoint(double maxTotalOps)
+{
+	gCheckpointPause.store(true, std::memory_order_release);
+	const u64 waitStarted = GetTickCount64();
+	for (;;)
+	{
+		CheckNewPoints();
+		if (gSolved || gCheckpointRequested)
+		{
+			if (gCheckpointRequested)
+				gInterrupted = true;
+			gCheckpointPause.store(false, std::memory_order_release);
+			return true;
+		}
+		bool ready = true;
+		for (int i = 0; i < GpuCnt; ++i)
+			if (!GpuKangs[i]->WorkerPaused.load(std::memory_order_acquire) &&
+				!GpuKangs[i]->WorkerDone.load(std::memory_order_acquire))
+				ready = false;
+		if (ready)
+			break;
+		if (GetTickCount64() - waitStarted >= CHECKPOINT_PAUSE_TIMEOUT_MS)
+		{
+			printf("Periodic checkpoint pause timed out; stopping workers before a host DP snapshot.\r\n");
+			gCheckpointPause.store(false, std::memory_order_release);
+			return false;
+		}
+		Sleep(10);
+	}
+	CheckNewPoints();
+	const bool saved = SaveCurrentCheckpoint(maxTotalOps);
+	gCheckpointPause.store(false, std::memory_order_release);
+	return saved;
 }
 
 bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt* pk_res)
@@ -357,10 +521,13 @@ bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt* pk_res)
 	ram /= (1024 * 1024 * 1024); //GB
 	printf("SOTA v2 method, estimated ops: 2^%.3f, RAM for DPs: %.3f GB.\r\n", log2(ops), ram);
 	gIsOpsLimit = false;
+	gInterrupted = false;
 	double MaxTotalOps = 0.0;
 	if (gMax > 0)
 	{
 		MaxTotalOps = gMax * ops;
+		if (gHaveResumeInfo && gResumeInfo.maxFactor == gMax && gResumeInfo.maxTotalOps > 0)
+			MaxTotalOps = gResumeInfo.maxTotalOps;
 		double ram_max = (32 + 4 + 4) * MaxTotalOps / dp_val; //+4 for grow allocation and memory fragmentation
 		ram_max += sizeof(TListRec) * 256 * 256 * 256; //3byte-prefix table
 		ram_max /= (1024 * 1024 * 1024); //GB
@@ -369,24 +536,60 @@ bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt* pk_res)
 
 
 
-	if (!gGenMode && gTamesFileName[0])
+	memset(db.Header, 0, sizeof(db.Header));
+	if (gHaveResumeInfo)
+	{
+		u8 target[64] = {};
+		if (!gGenMode)
+			PntToSolve.SaveToBuffer64(target);
+		if (gResumeInfo.mode != (gGenMode ? CHECKPOINT_TAMES : CHECKPOINT_SOLVE) ||
+			gResumeInfo.range != (u32)Range || gResumeInfo.dp != (u32)DP ||
+			memcmp(gResumeInfo.target, target, sizeof(target)) != 0)
+		{
+			printf("Checkpoint does not match this search\r\n");
+			gRunFailed = true;
+			return false;
+		}
+		if (!db.LoadFromFile(gResumeFile) ||
+			memcmp(db.Header, &gResumeInfo, sizeof(gResumeInfo)) != 0 ||
+			db.GetBlockCnt() != gResumeInfo.blockCount)
+		{
+			db.Clear();
+			printf("Checkpoint load failed\r\n");
+			gRunFailed = true;
+			return false;
+		}
+		printf("Checkpoint loaded: %llu DPs, %llu cumulative ops\r\n",
+			(unsigned long long)db.GetBlockCnt(), (unsigned long long)gResumeInfo.totalOps);
+		gIncompleteCheckpointLoaded = (gResumeInfo.reserved[0] & CHECKPOINT_FLAG_INCOMPLETE_DPS) != 0;
+		if (gIncompleteCheckpointLoaded)
+			printf("WARNING: resumed checkpoint is INCOMPLETE; previously lost DPs cannot be recovered.\r\n");
+	}
+	else if (!gGenMode && gTamesFileName[0])
 	{
 		printf("load tames...\r\n");
 		if (db.LoadFromFile(gTamesFileName))
 		{
 			printf("tames loaded\r\n");
-			if (db.Header[0] != gRange)
+			if (db.Header[0] != gRange || memcmp(db.Header, "RCKCP01", 7) == 0)
 			{
-				printf("loaded tames have different range, they cannot be used, clear\r\n");
+				printf("loaded tames have different range\r\n");
 				db.Clear();
+				gRunFailed = true;
+				return false;
 			}
 		}
 		else
+		{
 			printf("tames loading failed\r\n");
+			gRunFailed = true;
+			return false;
+		}
 	}
 
 	SetRndSeed(0); //use same seed to make tames from file compatible
-	PntTotalOps = 0;
+	PntTotalOps = gHaveResumeInfo ? gResumeInfo.totalOps : 0;
+	gDrainedOps = PntTotalOps;
 	PntIndex = 0;
 //prepare jumps
 	EcInt minjump, t;
@@ -441,12 +644,14 @@ bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt* pk_res)
 
 	u64 tm0 = GetTickCount64();
 	printf("GPUs started...\r\n");
+	fflush(stdout);
 
 #ifdef _WIN32
 	HANDLE thr_handles[MAX_GPU_CNT];
 #else
 	pthread_t thr_handles[MAX_GPU_CNT];
 #endif
+	bool launched[MAX_GPU_CNT] = {};
 
 	u32 ThreadID;
 	gSolved = false;
@@ -455,64 +660,193 @@ bool SolvePoint(EcPoint PntToSolve, int Range, int DP, EcInt* pk_res)
 	{
 #ifdef _WIN32
 		thr_handles[i] = (HANDLE)_beginthreadex(NULL, 0, kang_thr_proc, (void*)GpuKangs[i], 0, &ThreadID);
+		launched[i] = thr_handles[i] != NULL;
 #else
-		pthread_create(&thr_handles[i], NULL, kang_thr_proc, (void*)GpuKangs[i]);
+		launched[i] = pthread_create(&thr_handles[i], NULL, kang_thr_proc, (void*)GpuKangs[i]) == 0;
 #endif
+		if (!launched[i])
+		{
+			GpuKangs[i]->WorkerDone.store(true, std::memory_order_release);
+			GpuKangs[i]->ReleasePrepared();
+			gTotalErrors++;
+			printf("GPU %d worker thread could not start\r\n", GpuKangs[i]->CudaIndex);
+#ifdef _WIN32
+			InterlockedDecrement(&ThrCnt);
+#else
+			__sync_fetch_and_sub(&ThrCnt, 1);
+#endif
+		}
 	}
 
 	u64 tm_stats = GetTickCount64();
+	u64 tm_checkpoint = tm_stats;
 	while (!gSolved)
 	{
 		CheckNewPoints();
 		Sleep(10);
+		if (db.HasAllocationError())
+		{
+			gInterrupted = true;
+			gRunFailed = true;
+			printf("DP database allocation failed; stopping for checkpoint...\r\n");
+			break;
+		}
+		if (gDpLossThisRun.load(std::memory_order_acquire))
+		{
+			gRunFailed = true;
+			printf("DP loss detected; stopping to save an INCOMPLETE checkpoint.\r\n");
+			fflush(stdout);
+			break;
+		}
+		if (gCheckpointRequested)
+		{
+			gInterrupted = true;
+			printf("Interrupt requested; stopping for checkpoint...\r\n");
+			fflush(stdout);
+			break;
+		}
 		if (GetTickCount64() - tm_stats > 10 * 1000)
 		{
 			ShowStats(tm0, ops, dp_val);
 			tm_stats = GetTickCount64();
 		}
+		if (!gSolved && gCheckpointFile[0] && gCheckpointMinutes > 0 &&
+			GetTickCount64() - tm_checkpoint >= (u64)gCheckpointMinutes * 60000ull)
+		{
+			const bool saved = PauseAndSaveCheckpoint(MaxTotalOps);
+			if (gInterrupted || gSolved)
+				break;
+			if (!saved)
+			{
+				gRunFailed = true;
+				printf("Periodic checkpoint failed; stopping the search\r\n");
+				break;
+			}
+			tm_checkpoint = GetTickCount64();
+		}
+		if (gGenMode && gMaxDps && db.GetBlockCnt() >= gMaxDps)
+		{
+			gIsOpsLimit = true;
+			printf("TAME DP target reached\r\n");
+			break;
+		}
 
-		if ((MaxTotalOps > 0.0) && (PntTotalOps > MaxTotalOps))
+		if ((MaxTotalOps > 0.0) && (ReadPointTotalOps() > MaxTotalOps))
 		{
 			gIsOpsLimit = true;
 			printf("Operations limit reached\r\n");
 			break;
 		}
+		if (ThrCnt == 0)
+		{
+			printf("All GPU workers stopped before the search completed\r\n");
+			gRunFailed = true;
+			break;
+		}
 	}
 
 	printf("Stopping work ...\r\n");
+	fflush(stdout);
 	for (int i = 0; i < GpuCnt; i++)
 		GpuKangs[i]->Stop();
-	while (ThrCnt)
-		Sleep(10);
-	for (int i = 0; i < GpuCnt; i++)
+	const u64 stopStarted = GetTickCount64();
+	while (ThrCnt && GetTickCount64() - stopStarted < WORKER_STOP_TIMEOUT_MS)
 	{
+		CheckNewPoints();
+		Sleep(10);
+	}
+	gWorkerStopTimedOut = ThrCnt != 0;
+	CheckNewPoints();
+	if (gDpLossThisRun.load(std::memory_order_acquire) || db.HasAllocationError())
+		gRunFailed = true;
+	if (gWorkerStopTimedOut)
+	{
+		gRunFailed = true;
+		printf("GPU worker did not stop within %llu seconds; saving the available host DPs. In-flight GPU points may be omitted.\r\n",
+			(unsigned long long)(WORKER_STOP_TIMEOUT_MS / 1000));
+		fflush(stdout);
+	}
+	else
+	{
+		for (int i = 0; i < GpuCnt; i++)
+		{
+			if (!launched[i])
+				continue;
 #ifdef _WIN32
-		CloseHandle(thr_handles[i]);
+			CloseHandle(thr_handles[i]);
 #else
-		pthread_join(thr_handles[i], NULL);
+			pthread_join(thr_handles[i], NULL);
 #endif
+		}
 	}
 
-	if (gIsOpsLimit)
+	if (gSolved)
 	{
-		if (gGenMode)
+		K = (double)ReadPointTotalOps() / pow(2.0, Range / 2.0);
+		printf("Point solved, K: %.3f (with DP and GPU overheads)\r\n\r\n", K);
+		if (!gWorkerStopTimedOut)
+			db.Clear();
+		*pk_res = gPrivKey;
+		return true;
+	}
+	if (gIsOpsLimit || gInterrupted || gRunFailed)
+	{
+		if (gGenMode && gIsOpsLimit)
 		{
 			printf("saving tames...\r\n");
+			memset(db.Header, 0, sizeof(db.Header));
 			db.Header[0] = gRange; 
-			if (db.SaveToFile(gTamesFileName))
-				printf("tames saved\r\n");
+			std::string error;
+			if (SaveDatabaseAtomic(gTamesFileName, db, error))
+			{
+				if (gIncompleteCheckpointLoaded || gDpLossThisRun.load(std::memory_order_acquire) ||
+					db.HasAllocationError() || gRunFailed || gWorkerStopTimedOut)
+					printf("TAME file saved from an INCOMPLETE DP search; some points may be missing.\r\n");
+				else
+					printf("tames saved\r\n");
+			}
 			else
-				printf("tames saving failed\r\n");
+			{
+				printf("tames saving failed: %s\r\n", error.c_str());
+				gFinalSaveFailed = true;
+			}
 		}
-		db.Clear();
+		if (gCheckpointFile[0])
+		{
+			const int attempts = gWorkerStopTimedOut ? 3 : 1;
+			bool saved = false;
+			for (int attempt = 1; attempt <= attempts; ++attempt)
+			{
+				if (SaveCurrentCheckpoint(MaxTotalOps, gWorkerStopTimedOut))
+				{
+					saved = true;
+					break;
+				}
+				if (attempt < attempts)
+				{
+					printf("Retrying host DP snapshot (%d/%d)...\r\n", attempt + 1, attempts);
+					Sleep(1000);
+				}
+			}
+			if (!saved)
+			{
+				gFinalSaveFailed = true;
+				printf("CHECKPOINT SAVE FAILED; CURRENT HOST DPs WERE NOT SAVED.\r\n");
+			}
+		}
+		else if (gWorkerStopTimedOut)
+		{
+			if (db.GetBlockCnt())
+				printf("NO CHECKPOINT PATH; CURRENT HOST DPs WERE NOT SAVED.\r\n");
+			else
+				printf("No completed DP entries exist; no checkpoint was created.\r\n");
+		}
+		if (!gWorkerStopTimedOut)
+			db.Clear();
 		return false;
 	}
-
-	K = (double)PntTotalOps / pow(2.0, Range / 2.0);
-	printf("Point solved, K: %.3f (with DP and GPU overheads)\r\n\r\n", K);
 	db.Clear();
-	*pk_res = gPrivKey;
-	return true;
+	return false;
 }
 
 bool ParseCommandLine(int argc, char* argv[])
@@ -543,8 +877,20 @@ bool ParseCommandLine(int argc, char* argv[])
 			}
 		}
 		else
+		if (strcmp(argument, "-turbo") == 0)
+		{
+			gTurboRequested = true;
+		}
+		else
+		if (strcmp(argument, "-generic") == 0)
+		{
+			gGenericRequested = true;
+		}
+		else
 		if (strcmp(argument, "-dp") == 0)
 		{
+			if (ci >= argc)
+				return false;
 			int val = atoi(argv[ci]);
 			ci++;
 			if ((val < 14) || (val > 60))
@@ -557,6 +903,8 @@ bool ParseCommandLine(int argc, char* argv[])
 		else
 		if (strcmp(argument, "-range") == 0)
 		{
+			if (ci >= argc)
+				return false;
 			int val = atoi(argv[ci]);
 			ci++;
 			if ((val < 32) || (val > 170))
@@ -569,6 +917,8 @@ bool ParseCommandLine(int argc, char* argv[])
 		else
 		if (strcmp(argument, "-start") == 0)
 		{	
+			if (ci >= argc)
+				return false;
 			if (!gStart.SetHexStr(argv[ci]))
 			{
 				printf("error: invalid value for -start option\r\n");
@@ -580,6 +930,8 @@ bool ParseCommandLine(int argc, char* argv[])
 		else
 		if (strcmp(argument, "-pubkey") == 0)
 		{
+			if (ci >= argc)
+				return false;
 			if (!gPubKey.SetHexStr(argv[ci]))
 			{
 				printf("error: invalid value for -pubkey option\r\n");
@@ -590,15 +942,19 @@ bool ParseCommandLine(int argc, char* argv[])
 		else
 		if (strcmp(argument, "-tames") == 0)
 		{
+			if (ci >= argc || !argv[ci][0] || strlen(argv[ci]) >= sizeof(gTamesFileName))
+				return false;
 			strcpy(gTamesFileName, argv[ci]);
 			ci++;
 		}
 		else
 		if (strcmp(argument, "-max") == 0)
 		{
+			if (ci >= argc)
+				return false;
 			double val = atof(argv[ci]);
 			ci++;
-			if (val < 0.001)
+			if (!std::isfinite(val) || val < 0.001)
 			{
 				printf("error: invalid value for -max option\r\n");
 				return false;
@@ -606,27 +962,178 @@ bool ParseCommandLine(int argc, char* argv[])
 			gMax = val;
 		}
 		else
+		if (strcmp(argument, "-max-dps") == 0)
+		{
+			if (ci >= argc)
+				return false;
+			for (const char* digit = argv[ci]; *digit; ++digit)
+				if (*digit < '0' || *digit > '9')
+				{
+					printf("error: invalid value for -max-dps\r\n");
+					return false;
+				}
+			char* end = NULL;
+			errno = 0;
+			unsigned long long value = strtoull(argv[ci++], &end, 10);
+			if (errno || !end || *end || !value)
+			{
+				printf("error: invalid value for -max-dps\r\n");
+				return false;
+			}
+			gMaxDps = (u64)value;
+		}
+		else
+		if (strcmp(argument, "-checkpoint") == 0 || strcmp(argument, "-resume") == 0)
+		{
+			if (ci >= argc || !argv[ci][0])
+			{
+				printf("error: %s requires a checkpoint file path\r\n", argument);
+				return false;
+			}
+			if (strlen(argv[ci]) >= sizeof(gCheckpointFile))
+			{
+				printf("error: checkpoint file path is too long\r\n");
+				return false;
+			}
+			strcpy(strcmp(argument, "-resume") == 0 ? gResumeFile : gCheckpointFile, argv[ci++]);
+		}
+		else
+		if (strcmp(argument, "-checkpoint-hours") == 0 || strcmp(argument, "-checkpoint-minutes") == 0)
+		{
+			if (ci >= argc)
+				return false;
+			char* end = NULL;
+			long value = strtol(argv[ci++], &end, 10);
+			const bool hours = strcmp(argument, "-checkpoint-hours") == 0;
+			if (!end || *end || value < 0 || value > (hours ? 8760 : 525600))
+			{
+				printf("error: invalid checkpoint interval\r\n");
+				return false;
+			}
+			gCheckpointMinutes = (int)(hours ? value * 60 : value);
+		}
+		else
 		{
 			printf("error: unknown option %s\r\n", argument);
 			return false;
 		}
 	}
-	if (!gPubKey.x.IsZero())
+	if (gTurboRequested && gGenericRequested)
+	{
+		printf("error: -turbo and -generic cannot be combined\r\n");
+		return false;
+	}
+	if (gResumeFile[0])
+	{
+		std::string error;
+		if (!ReadCheckpointInfo(gResumeFile, gResumeInfo, error))
+		{
+			printf("error: cannot resume: %s\r\n", error.c_str());
+			return false;
+		}
+		gHaveResumeInfo = true;
+		if (!gRange)
+			gRange = gResumeInfo.range;
+		if (!gDP)
+			gDP = gResumeInfo.dp;
+		if (!gMax)
+			gMax = gResumeInfo.maxFactor;
+		if (!gMaxDps)
+			gMaxDps = gResumeInfo.maxDps;
+		gGenMode = gResumeInfo.mode == CHECKPOINT_TAMES;
+		if (!gCheckpointFile[0])
+			strcpy(gCheckpointFile, gResumeFile);
+		if (gGenMode && (!gTamesFileName[0] || !gPubKey.x.IsZero()))
+		{
+			printf("error: TAME checkpoint resume requires -tames <final-file> and no -pubkey\r\n");
+			return false;
+		}
+		if (gGenMode && IsFileExist(gTamesFileName))
+		{
+			printf("error: final TAME file already exists; choose a different -tames path to resume\r\n");
+			return false;
+		}
+		if (!gGenMode && (gPubKey.x.IsZero() || gTamesFileName[0]))
+		{
+			printf("error: solve checkpoint resume requires -pubkey and cannot combine with -tames\r\n");
+			return false;
+		}
+	}
+	else if (gTamesFileName[0] && !IsFileExist(gTamesFileName))
+	{
+		if (!gPubKey.x.IsZero())
+		{
+			printf("error: TAME generation cannot combine with -pubkey\r\n");
+			return false;
+		}
+		if (gMax == 0.0 && !gMaxDps)
+		{
+			printf("error: specify -max or -max-dps to generate tames\r\n");
+			return false;
+		}
+		gGenMode = true;
+	}
+	if (!gPubKey.x.IsZero() && !gGenMode)
 		if (!gStartSet || !gRange || !gDP)
 		{
 			printf("error: you must also specify -dp, -range and -start options\r\n");
 			return false;
 		}
-	if (gTamesFileName[0] && !IsFileExist(gTamesFileName))
+	if (gHaveResumeInfo && (gResumeInfo.range != gRange || gResumeInfo.dp != gDP))
 	{
-		if (gMax == 0.0)
-		{
-			printf("error: you must also specify -max option to generate tames\r\n");
+		printf("error: checkpoint range or DP does not match command line\r\n");
+		return false;
+	}
+	if (gMaxDps && !gGenMode)
+	{
+		printf("error: -max-dps applies only to TAME generation\r\n");
+		return false;
+	}
+	if ((gCheckpointFile[0] || gResumeFile[0]) && gPubKey.x.IsZero() && !gGenMode)
+	{
+		printf("error: checkpoints are not supported in benchmark mode\r\n");
+		return false;
+	}
+	if (gGenMode && !gCheckpointFile[0])
+	{
+		if (strlen(gTamesFileName) + strlen(".checkpoint") >= sizeof(gCheckpointFile))
 			return false;
-		}
-		gGenMode = true;
+		sprintf(gCheckpointFile, "%s.checkpoint", gTamesFileName);
+	}
+	if (gCheckpointFile[0] && gTamesFileName[0] &&
+		strcmp(gCheckpointFile, gTamesFileName) == 0)
+	{
+		printf("error: checkpoint and TAME file paths must differ\r\n");
+		return false;
+	}
+	if (gCheckpointFile[0] && IsFileExist(gCheckpointFile) &&
+		(!gResumeFile[0] || strcmp(gCheckpointFile, gResumeFile) != 0))
+	{
+		printf("error: checkpoint file already exists; use -resume to preserve its progress\r\n");
+		return false;
 	}
 	return true;
+}
+
+void PrintCommandLineHelp()
+{
+	printf("Usage: RCKangaroo.exe -gpu 0 -dp <bits> -range <bits> -start <hex> -pubkey <hex> [options]\r\n");
+	printf("       RCKangaroo.exe -help\r\n\r\n");
+	printf("Options:\r\n");
+	printf("  -gpu <ids>                 GPU indices (default: all available GPUs)\r\n");
+	printf("  -turbo                     Enable stock turbo on other sm120 GPUs (desktop RTX 5090 uses Stage 10)\r\n");
+	printf("  -generic                   Use generic CUDA kernels instead of turbo\r\n");
+	printf("  -dp <bits>                 Distinguished point bits (14..60)\r\n");
+	printf("  -range <bits>              Search range (32..170)\r\n");
+	printf("  -start <hex>               Search start offset\r\n");
+	printf("  -pubkey <hex>              Public key; omit for benchmark mode\r\n");
+	printf("  -tames <file>              Load or generate a reusable TAME file\r\n");
+	printf("  -max <factor>              Cumulative operation limit\r\n");
+	printf("  -max-dps <count>           TAME generation DP limit\r\n");
+	printf("  -checkpoint <file>         Save periodic and Ctrl+C DP-table checkpoints\r\n");
+	printf("  -resume <file>             Resume a DP-table checkpoint\r\n");
+	printf("  -checkpoint-minutes <n>   Checkpoint interval (default: 15; 0 disables periodic saves)\r\n");
+	printf("  -checkpoint-hours <n>     Checkpoint interval in hours\r\n");
 }
 
 int main(int argc, char* argv[])
@@ -651,6 +1158,11 @@ int main(int argc, char* argv[])
 #ifdef DEBUG_MODE
 	printf("DEBUG MODE\r\n\r\n");
 #endif
+	if (argc == 2 && (strcmp(argv[1], "-help") == 0 || strcmp(argv[1], "--help") == 0))
+	{
+		PrintCommandLineHelp();
+		return 0;
+	}
 
 	InitEc();
 	SetRndSeed(GetTickCount64());
@@ -659,11 +1171,39 @@ int main(int argc, char* argv[])
 	gStartSet = false;
 	gTamesFileName[0] = 0;
 	gMax = 0.0;
+	gMaxDps = 0;
 	gGenMode = false;
 	gIsOpsLimit = false;
+	gInterrupted = false;
+	gCheckpointFile[0] = 0;
+	gResumeFile[0] = 0;
+	gCheckpointMinutes = 15;
+	gHaveResumeInfo = false;
+	gFinalSaveFailed = false;
+	gRunFailed = false;
+	gWorkerStopTimedOut = false;
+	gIncompleteCheckpointLoaded = false;
+	gDpLossThisRun.store(false, std::memory_order_release);
+	gTurboRequested = false;
+	gGenericRequested = false;
+	gCheckpointRequested = 0;
 	memset(gGPUs_Mask, 1, sizeof(gGPUs_Mask));
 	if (!ParseCommandLine(argc, argv))
-		return 0;
+		return 1;
+	if (gCheckpointFile[0])
+	{
+#ifdef _WIN32
+		if (!SetConsoleCtrlHandler(NULL, FALSE) ||
+			!SetConsoleCtrlHandler(CheckpointControlHandler, TRUE))
+#else
+		if (signal(SIGINT, CheckpointSignalHandler) == SIG_ERR ||
+			signal(SIGTERM, CheckpointSignalHandler) == SIG_ERR)
+#endif
+		{
+			printf("Cannot install checkpoint interrupt handler\r\n");
+			return 1;
+		}
+	}
 
 	InitGpus();
 
@@ -707,7 +1247,7 @@ int main(int argc, char* argv[])
 
 		if (!SolvePoint(PntToSolve, gRange, gDP, &pk_found))
 		{
-			if (!gIsOpsLimit)
+			if (!gIsOpsLimit && !gInterrupted)
 				printf("FATAL ERROR: SolvePoint failed\r\n");
 			goto label_end;
 		}
@@ -763,7 +1303,7 @@ int main(int argc, char* argv[])
 
 			if (!SolvePoint(PntToSolve, gRange, gDP, &pk_found))
 			{
-				if (!gIsOpsLimit)
+				if (!gIsOpsLimit && !gInterrupted)
 					printf("FATAL ERROR: SolvePoint failed\r\n");
 				break;
 			}
@@ -774,7 +1314,7 @@ int main(int argc, char* argv[])
 				printf("FATAL ERROR: Found key is wrong!\r\n");
 				break;
 			}
-			TotalOps += PntTotalOps;
+			TotalOps += ReadPointTotalOps();
 			TotalSolved++;
 			u64 ops_per_pnt = TotalOps / TotalSolved;
 			double K = (double)ops_per_pnt / pow(2.0, gRange / 2.0);
@@ -783,10 +1323,18 @@ int main(int argc, char* argv[])
 		}
 	}
 label_end:
+	if (gWorkerStopTimedOut)
+	{
+		printf("Exiting after bounded worker shutdown; CUDA cleanup was skipped because a worker remained blocked.\r\n");
+		fflush(stdout);
+		fflush(stderr);
+		std::_Exit(gFinalSaveFailed ? 2 : 1);
+	}
 	for (int i = 0; i < GpuCnt; i++)
 		delete GpuKangs[i];
 	DeInitEc();
 	free(pPntList2);
 	free(pPntList);
+	return gFinalSaveFailed ? 2 : (gRunFailed ? 1 : 0);
 }
 

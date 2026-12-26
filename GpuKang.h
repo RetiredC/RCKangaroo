@@ -8,6 +8,7 @@
 
 #include "Ec.h"
 #include "CallCubin.h"
+#include <atomic>
 
 #define STATS_WND_SIZE	16
 
@@ -28,7 +29,7 @@ struct TPointPriv
 class RCGpuKang
 {
 private:
-	bool StopFlag;
+	std::atomic<bool> StopFlag{false};
 	EcPoint PntToSolve;
 	int Range; //in bits
 	int DP; //in bits
@@ -37,14 +38,15 @@ private:
 	CriticalSection cr;
 	std::vector<int> lsToRestart; //list of kangs to restart
 	void DoRestartKangs();
+	bool WaitForStartupControl();
 
-	u32* DPs_out;
-	TKparams Kparams;
+	u32* DPs_out = nullptr;
+	TKparams Kparams = {};
 
 	EcInt HalfRange;
 	EcPoint PntHalfRange;
 	EcPoint NegPntHalfRange;
-	TPointPriv* RndPnts;
+	TPointPriv* RndPnts = nullptr;
 	EcJMP* EcJumps1;
 	EcJMP* EcJumps2;
 	EcJMP* EcJumps3;
@@ -72,14 +74,18 @@ public:
 	int KangCnt;
 	int JumperInd;
 	bool Failed;
+	std::atomic<bool> WorkerPaused{false};
+	std::atomic<bool> WorkerDone{false};
 
 	bool Is5xxx;
+	bool UseStage10Cubin = false;
 	int sm_inv_cnt; //number of SMs used for inverse calculation
 
 	int CalcKangCnt();
 	bool Prepare(EcPoint _PntToSolve, int _Range, int _DP, EcJMP* _EcJumps1, EcJMP* _EcJumps2, EcJMP* _EcJumps3);
 	void Stop();
 	void Execute();
+	void ReleasePrepared();
 	void ToRestartKangaroo(int KangInd);
 
 	u32 dbg[256];
