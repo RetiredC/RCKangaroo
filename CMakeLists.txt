@@ -1,8 +1,15 @@
 cmake_minimum_required(VERSION 3.17)
 
 # Must be set before project(), because this project compiles a .cu file.
-set(CUDAToolkit_ROOT "/usr/local/cuda-12.8" CACHE PATH "CUDA Toolkit root")
-set(CMAKE_CUDA_COMPILER "${CUDAToolkit_ROOT}/bin/nvcc" CACHE FILEPATH "CUDA compiler")
+if(WIN32)
+    set(_default_cuda_root "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.5")
+    set(_nvcc_name "nvcc.exe")
+else()
+    set(_default_cuda_root "/usr/local/cuda-12.8")
+    set(_nvcc_name "nvcc")
+endif()
+set(CUDAToolkit_ROOT "${_default_cuda_root}" CACHE PATH "CUDA Toolkit root")
+set(CMAKE_CUDA_COMPILER "${CUDAToolkit_ROOT}/bin/${_nvcc_name}" CACHE FILEPATH "CUDA compiler")
 
 project(rckangaroo
     VERSION 1.0
@@ -41,6 +48,7 @@ set(PROJECT_SOURCES
     GpuKang.cpp
     Ec.cpp
     utils.cpp
+    Checkpoint.cpp
     CallCubin.cpp
     RCGpuCore.cu
 )
@@ -52,14 +60,20 @@ target_include_directories(${TARGET_NAME} PRIVATE
     ${CUDAToolkit_INCLUDE_DIRS}
 )
 
-# Preserve the PTX targets from the old Makefile exactly.
-target_compile_options(${TARGET_NAME} PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_89,code=compute_89>
-    $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_86,code=compute_86>
-    $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_75,code=compute_75>
-    $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_61,code=compute_61>
-)
+# CUDA 13 dropped sm_61, while CUDA 12.8 and newer support sm_120.
+set(RCK_CUDA_ARCHES 75 86 89)
+if(CUDAToolkit_VERSION VERSION_LESS 13.0)
+    list(APPEND RCK_CUDA_ARCHES 61)
+endif()
+if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
+    list(APPEND RCK_CUDA_ARCHES 120)
+endif()
+target_compile_options(${TARGET_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+foreach(_arch IN LISTS RCK_CUDA_ARCHES)
+    target_compile_options(${TARGET_NAME} PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_${_arch},code=compute_${_arch}>
+    )
+endforeach()
 
 # Match the working project: static CUDA runtime plus NVIDIA driver API.
 if(NOT TARGET CUDA::cudart_static)

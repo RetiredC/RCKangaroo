@@ -6,6 +6,11 @@
 
 #include "utils.h"
 #include <wchar.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #ifdef _WIN32
 
@@ -67,6 +72,14 @@ u64 GetTickCount64()
 #define RECS_IN_PAGE		(MEM_PAGE_SIZE / DB_REC_LEN)
 #define MAX_PAGES_CNT		(0xFFFFFFFF / RECS_IN_PAGE)
 
+static u64 UpdatePayloadHash(u64 hash, const void* data, size_t size)
+{
+	const u8* bytes = (const u8*)data;
+	for (size_t i = 0; i < size; ++i)
+		hash = (hash ^ bytes[i]) * 1099511628211ull;
+	return hash;
+}
+
 MemPool::MemPool()
 {
 	pnt = 0;
@@ -93,7 +106,11 @@ void* MemPool::AllocRec(u32* cmp_ptr)
 	{
 		if (pages.size() >= MAX_PAGES_CNT)
 			return NULL; //overflow
-		pages.push_back(malloc(MEM_PAGE_SIZE));
+		void* page = malloc(MEM_PAGE_SIZE);
+		if (!page)
+			return NULL;
+		try { pages.push_back(page); }
+		catch (...) { free(page); return NULL; }
 		pnt = 0;
 	}
 	u32 page_ind = (u32)pages.size() - 1;
@@ -114,6 +131,8 @@ TFastBase::TFastBase()
 {
 	memset(lists, 0, sizeof(lists));
 	memset(Header, 0, sizeof(Header));
+	blockCount = 0;
+	allocationFailed = false;
 }
 
 TFastBase::~TFastBase()
@@ -136,15 +155,12 @@ void TFastBase::Clear()
 			}
 		mps[i].Clear();
 	}
+	blockCount = 0;
+	allocationFailed = false;
 }
 
 u64 TFastBase::GetBlockCnt()
 {
-	u64 blockCount = 0;
-	for (int i = 0; i < 256; i++)
-		for (int j = 0; j < 256; j++)
-			for (int k = 0; k < 256; k++)
-			blockCount += lists[i][j][k].cnt;
 	return blockCount;
 }
 
@@ -183,17 +199,32 @@ u8* TFastBase::AddDataBlock(u8* data, int pos)
 		if (newcap > 0xFFFF)
 			newcap = 0xFFFF;
 		if (newcap <= list->capacity)
+		{
+			allocationFailed = true;
 			return NULL; //failed
-		list->data = (u32*)realloc(list->data, newcap * sizeof(u32));
+		}
+		u32* newdata = (u32*)realloc(list->data, newcap * sizeof(u32));
+		if (!newdata)
+		{
+			allocationFailed = true;
+			return NULL;
+		}
+		list->data = newdata;
 		list->capacity = newcap;
 	}
 	int first = (pos < 0) ? lower_bound(list, data[0], data + 3) : pos;
-	memmove(list->data + first + 1, list->data + first, (list->cnt - first) * sizeof(u32));
 	u32 cmp_ptr;
 	void* ptr = mps[data[0]].AllocRec(&cmp_ptr);
+	if (!ptr)
+	{
+		allocationFailed = true;
+		return NULL;
+	}
+	memmove(list->data + first + 1, list->data + first, (list->cnt - first) * sizeof(u32));
 	list->data[first] = cmp_ptr;
 	memcpy(ptr, data + 3, DB_REC_LEN);
 	list->cnt++;
+	blockCount++;
 	return (u8*)ptr;
 }
 
@@ -227,79 +258,113 @@ label_not_found:
 }
 
 //slow but I hope you are not going to create huge DB with this proof-of-concept software
-bool TFastBase::LoadFromFile(char* fn)
+bool TFastBase::LoadFromFile(const char* fn)
 {
 	Clear();
+	memset(Header, 0, sizeof(Header));
 	FILE* fp = fopen(fn, "rb");
 	if (!fp)
 		return false;
+	setvbuf(fp, NULL, _IOFBF, 1024 * 1024);
 	if (fread(Header, 1, sizeof(Header), fp) != sizeof(Header))
-	{
-		fclose(fp);
-		return false;
-	}
+		goto load_failed;
 	for (int i = 0; i < 256; i++)
 		for (int j = 0; j < 256; j++)
 			for (int k = 0; k < 256; k++)
 			{
 				TListRec* list = &lists[i][j][k];
-				fread(&list->cnt, 1, 2, fp);
-				if (list->cnt)
+				u16 count = 0;
+				if (fread(&count, 1, sizeof(count), fp) != sizeof(count))
+					goto load_failed;
+				if (count)
 				{
-					u32 grow = list->cnt / 2;
+					u32 grow = count / 2;
 					if (grow < DB_MIN_GROW_CNT)
 						grow = DB_MIN_GROW_CNT;
-					u32 newcap = list->cnt + grow;
+					u32 newcap = count + grow;
 					if (newcap > 0xFFFF)
 						newcap = 0xFFFF;
-					list->data = (u32*)realloc(list->data, newcap * sizeof(u32));
+					list->data = (u32*)malloc(newcap * sizeof(u32));
+					if (!list->data)
+						goto load_failed;
 					list->capacity = newcap;
 
-					for (int m = 0; m < list->cnt; m++)
+					for (int m = 0; m < count; m++)
 					{
 						u32 cmp_ptr;
 						void* ptr = mps[i].AllocRec(&cmp_ptr);
-						list->data[m] = cmp_ptr;
+						if (!ptr)
+							goto load_failed;
 						if (fread(ptr, 1, DB_REC_LEN, fp) != DB_REC_LEN)
-						{
-							fclose(fp);
-							return false;
-						}
+							goto load_failed;
+						list->data[m] = cmp_ptr;
+						list->cnt++;
+						blockCount++;
 					}
 				}
 			}
-	fclose(fp);
+	{
+		const bool trailingData = fgetc(fp) != EOF || ferror(fp);
+		const bool closeFailed = fclose(fp) != 0;
+		if (trailingData || closeFailed)
+			goto clear_failed_load;
+	}
 	return true;
+
+load_failed:
+	fclose(fp);
+clear_failed_load:
+	Clear();
+	memset(Header, 0, sizeof(Header));
+	return false;
 }
 
-bool TFastBase::SaveToFile(char* fn)
+bool TFastBase::SaveToFile(const char* fn, u64* payloadHash)
 {
 	FILE* fp = fopen(fn, "wb");
 	if (!fp)
 		return false;
+	u64 hash = 14695981039346656037ull;
+	if (payloadHash)
+		hash = UpdatePayloadHash(hash, Header, sizeof(Header));
+	setvbuf(fp, NULL, _IOFBF, 1024 * 1024);
 	if (fwrite(Header, 1, sizeof(Header), fp) != sizeof(Header))
-	{
-		fclose(fp);
-		return false;
-	}
+		goto save_failed;
 	for (int i = 0; i < 256; i++)
 		for (int j = 0; j < 256; j++)
 			for (int k = 0; k < 256; k++)
 			{
 				TListRec* list = &lists[i][j][k];
-				fwrite(&list->cnt, 1, 2, fp);
+				if (fwrite(&list->cnt, 1, sizeof(list->cnt), fp) != sizeof(list->cnt))
+					goto save_failed;
+				if (payloadHash)
+					hash = UpdatePayloadHash(hash, &list->cnt, sizeof(list->cnt));
 				for (int m = 0; m < list->cnt; m++)
 				{
 					void* ptr = mps[i].GetRecPtr(list->data[m]);
 					if (fwrite(ptr, 1, DB_REC_LEN, fp) != DB_REC_LEN)
-					{
-						fclose(fp);
-						return false;
-					}
+						goto save_failed;
+					if (payloadHash)
+						hash = UpdatePayloadHash(hash, ptr, DB_REC_LEN);
 				}
 			}
-	fclose(fp);
+	if (fflush(fp) != 0)
+		goto save_failed;
+#ifdef _WIN32
+	if (_commit(_fileno(fp)) != 0)
+#else
+	if (fsync(fileno(fp)) != 0)
+#endif
+		goto save_failed;
+	if (fclose(fp) != 0)
+		return false;
+	if (payloadHash)
+		*payloadHash = hash;
 	return true;
+
+save_failed:
+	fclose(fp);
+	return false;
 }
 
 bool IsFileExist(char* fn)
