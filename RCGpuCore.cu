@@ -492,61 +492,77 @@ __device__ __forceinline__ void DoublePoint(u64* res_x, u64* res_y, u64* pntx, u
 	SubModP(res_y, tmp2, pnty);
 }
 
-//this kernel calculates start points of kangs
+// Calculate one point group in short scalar-bit segments so startup can stop
+// between launches. LastPnts is temporary scratch until initialization ends.
+static_assert(MD_LEN * 2 * 32 >= 18 * sizeof(u64), "LastPnts is too small for startup state");
 extern "C" __launch_bounds__(BLOCK_SIZE, 1)
-__global__ void KernelGen(const TKparams Kparams)
+__global__ void KernelGen(const TKparams Kparams, u32 group, u32 first_bit, u32 bit_count, bool last_segment)
 {
 	u32 PartStride = PNT_GROUP_CNT * (Kparams.BlockCnt * 256 * 32);
 	u64* L2x = Kparams.L2 + 4 * (THREAD_X + BLOCK_SIZE * BLOCK_X);
 	u64* L2y = L2x + PartStride / 8;
 	u64* L2d = L2y + PartStride / 8;
 
-	for (u32 group = 0; group < PNT_GROUP_CNT; group++)
-	{
-		__align__(16) u64 x0[4], y0[4], d[4];
-		__align__(16) u64 x[4], y[4];
-		__align__(16) u64 tx[4], ty[4];
-		__align__(16) u64 t2x[4], t2y[4];
-		
-		u32 kang_ind = THREAD_X + BLOCK_X * BLOCK_SIZE + group * (BLOCK_SIZE * Kparams.BlockCnt);
+	__align__(16) u64 x0[4], y0[4], d[4];
+	__align__(16) u64 x[4], y[4];
+	__align__(16) u64 tx[4], ty[4];
+	__align__(16) u64 t2x[4], t2y[4];
 
-		LOAD_VAL_256(x0, L2x, group)
-		LOAD_VAL_256(y0, L2y, group)
-		LOAD_VAL_256(d, L2d, group)
-		
+	u32 kang_ind = THREAD_X + BLOCK_X * BLOCK_SIZE + group * (BLOCK_SIZE * Kparams.BlockCnt);
+	u64* scratch = Kparams.LastPnts + 18ull * kang_ind;
+	LOAD_VAL_256(x0, L2x, group)
+	LOAD_VAL_256(y0, L2y, group)
+	LOAD_VAL_256(d, L2d, group)
+
+	bool first;
+	if (first_bit == 0)
+	{
+		x[0] = x[1] = x[2] = x[3] = 0;
+		y[0] = y[1] = y[2] = y[3] = 0;
 		tx[0] = GX_0; tx[1] = GX_1; tx[2] = GX_2; tx[3] = GX_3;
 		ty[0] = GY_0; ty[1] = GY_1; ty[2] = GY_2; ty[3] = GY_3;
+		first = true;
+	}
+	else
+	{
+		Copy_u64_x4(x, scratch)
+		Copy_u64_x4(y, scratch + 4)
+		Copy_u64_x4(tx, scratch + 8)
+		Copy_u64_x4(ty, scratch + 12)
+		first = scratch[16] != 0;
+	}
 
-		bool first = true;
-		int n = 2;
-		while ((n >= 0) && !d[n]) 
-			n--;
-		if (n < 0)
-			continue; //error
-		int index = __clzll(d[n]);
-		for (int i = 0; i <= 64 * n + (63 - index); i++)
+	int n = 2;
+	while ((n >= 0) && !d[n])
+		n--;
+	if (n < 0)
+		return; //invalid zero distance, as in the original generator
+	int highest_bit = 64 * n + (63 - __clzll(d[n]));
+	for (u32 i = first_bit; i < first_bit + bit_count && i <= (u32)highest_bit; i++)
+	{
+		u8 v = (d[i / 64] >> (i % 64)) & 1;
+		if (v)
 		{
-			u8 v = (d[i / 64] >> (i % 64)) & 1;
-			if (v)
+			if (first)
 			{
-				if (first)
-				{
-					first = false;
-					Copy_u64_x4(x, tx);
-					Copy_u64_x4(y, ty);
-				}
-				else
-				{
-					AddPoints(t2x, t2y, x, y, tx, ty);
-					Copy_u64_x4(x, t2x);
-					Copy_u64_x4(y, t2y);
-				}
+				first = false;
+				Copy_u64_x4(x, tx);
+				Copy_u64_x4(y, ty);
 			}
-			DoublePoint(t2x, t2y, tx, ty);
-			Copy_u64_x4(tx, t2x);
-			Copy_u64_x4(ty, t2y);
+			else
+			{
+				AddPoints(t2x, t2y, x, y, tx, ty);
+				Copy_u64_x4(x, t2x);
+				Copy_u64_x4(y, t2y);
+			}
 		}
+		DoublePoint(t2x, t2y, tx, ty);
+		Copy_u64_x4(tx, t2x);
+		Copy_u64_x4(ty, t2y);
+	}
 
+	if (last_segment)
+	{
 		if (!Kparams.IsGenMode)
 			if (kang_ind >= Kparams.KangCnt / 3)
 			{
@@ -554,9 +570,16 @@ __global__ void KernelGen(const TKparams Kparams)
 				Copy_u64_x4(x, t2x);
 				Copy_u64_x4(y, t2y);
 			}
-
 		SAVE_VAL_256(L2x, x, group)
 		SAVE_VAL_256(L2y, y, group)
+	}
+	else
+	{
+		Copy_u64_x4(scratch, x)
+		Copy_u64_x4(scratch + 4, y)
+		Copy_u64_x4(scratch + 8, tx)
+		Copy_u64_x4(scratch + 12, ty)
+		scratch[16] = first ? 1 : 0;
 	}
 }
 
@@ -575,9 +598,10 @@ void CallGpuKernelC(TKparams Kparams)
 	KernelC << < Kparams.BlockCnt, Kparams.BlockSize, Kparams.KernelC_LDS_Size >> > (Kparams);
 }
 
-void CallGpuKernelGen(TKparams Kparams)
+cudaError_t CallGpuKernelGen(TKparams Kparams, u32 group, u32 first_bit, u32 bit_count, bool last_segment)
 {
-	KernelGen << < Kparams.BlockCnt, Kparams.BlockSize, 0 >> > (Kparams);
+	KernelGen << < Kparams.BlockCnt, Kparams.BlockSize, 0 >> > (Kparams, group, first_bit, bit_count, last_segment);
+	return cudaGetLastError();
 }
 
 cudaError_t cuSetGpuParams(TKparams Kparams, u64* _jmp2_table)
